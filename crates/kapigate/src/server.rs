@@ -126,8 +126,15 @@ impl Gateway {
         // config without it.
         let kapi = config.kapi.as_ref();
         let kapi_url = kapi.map(|k| k.url.clone()).unwrap_or_default();
+        // The env rides a Secret ref in containers (a ConfigMap can't
+        // hold a Secret reference); the config field stays for bare
+        // hosts.
+        let kapi_token = std::env::var("KAPI_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .or_else(|| kapi.and_then(|k| k.token.clone()));
         Self {
-            informer: Informer::new(&kapi_url, kapi.and_then(|k| k.token.as_deref())),
+            informer: Informer::new(&kapi_url, kapi_token.as_deref()),
             cache: EdgeCache::default(),
             assets: std::sync::Arc::new(crate::assets_store::AssetStore::new(registry)),
             drain: graceful_handover::GracefulShutdown::new(),
