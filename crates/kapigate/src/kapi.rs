@@ -71,13 +71,28 @@ pub struct Informer {
 }
 
 impl Informer {
-    pub fn new(kapi_url: &str) -> Self {
+    pub fn new(kapi_url: &str, token: Option<&str>) -> Self {
         let (seeded_tx, seeded_rx) = watch::channel(false);
+        // A Kubernetes-API route table rides a bearer (the in-cluster
+        // ServiceAccount token); the unauthenticated kapi face passes
+        // no header at all.
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = token {
+            if let Ok(value) =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+        }
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap_or_default();
         Self {
             seeded_tx,
             seeded_rx,
             table: Arc::new(RwLock::new(Table::default())),
-            http: reqwest::Client::new(),
+            http,
             base: kapi_url.trim_end_matches('/').to_owned(),
             states: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }

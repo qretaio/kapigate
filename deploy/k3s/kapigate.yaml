@@ -1,0 +1,54 @@
+# kapigate as a k3s workload — the conformance/smoke deployment.
+# hostNetwork so the harness can reach the gateway on the node's :8890.
+# The kapi URL is the node-local kubectl proxy (unauthenticated reads),
+# the same surface CI provisions.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kapigate-config
+  namespace: qreta-smoke
+data:
+  gateway.toml: |
+    [listen]
+    addr = "0.0.0.0:8890"
+
+    [kapi]
+    url = "http://127.0.0.1:8001"
+
+    [roll]
+    converge_secs = 30
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kapigate
+  namespace: qreta-smoke
+  labels:
+    app: kapigate
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kapigate
+  template:
+    metadata:
+      labels:
+        app: kapigate
+    spec:
+      hostNetwork: true
+      containers:
+        - name: kapigate
+          image: ghcr.io/qretaio/gateway:latest
+          command: ["/gateway"]
+          args: ["/etc/kapigate/gateway.toml"]
+          ports:
+            - name: http
+              containerPort: 8890
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kapigate
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: kapigate-config

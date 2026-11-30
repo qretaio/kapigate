@@ -124,13 +124,10 @@ impl Gateway {
         // embedded arm injects the in-process server's URL there
         // before this runs; the standalone subcommand refuses a
         // config without it.
-        let kapi_url = config
-            .kapi
-            .as_ref()
-            .map(|k| k.url.clone())
-            .unwrap_or_default();
+        let kapi = config.kapi.as_ref();
+        let kapi_url = kapi.map(|k| k.url.clone()).unwrap_or_default();
         Self {
-            informer: Informer::new(&kapi_url),
+            informer: Informer::new(&kapi_url, kapi.and_then(|k| k.token.as_deref())),
             cache: EdgeCache::default(),
             assets: std::sync::Arc::new(crate::assets_store::AssetStore::new(registry)),
             drain: graceful_handover::GracefulShutdown::new(),

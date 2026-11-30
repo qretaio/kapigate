@@ -191,6 +191,10 @@ fn default_tls_listen() -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct KapiConfig {
     pub url: String,
+    /// The bearer for a Kubernetes-API route table (in-cluster
+    /// ServiceAccount token). Absent = the unauthenticated kapi face.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
