@@ -120,11 +120,14 @@ fn rule(name: &str, limit: u32, per_route: bool) -> RateLimitRule {
 async fn a_client_past_its_budget_gets_429_and_never_reaches_the_node() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
-    let addr = boot(config(
-        "http://127.0.0.1:1",
+    let addr = boot(
+        config(
+            "http://127.0.0.1:1",
+            node,
+            vec![rule("per-client", 2, false)],
+        ),
         node,
-        vec![rule("per-client", 2, false)],
-    ), node)
+    )
     .await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/");
@@ -160,11 +163,10 @@ async fn a_client_past_its_budget_gets_429_and_never_reaches_the_node() {
 async fn a_gateway_face_is_not_rate_limited() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
-    let addr = boot(config(
-        "http://127.0.0.1:1",
+    let addr = boot(
+        config("http://127.0.0.1:1", node, vec![rule("one", 1, false)]),
         node,
-        vec![rule("one", 1, false)],
-    ), node)
+    )
     .await;
     let client = reqwest::Client::new();
     for _ in 0..3 {
@@ -181,11 +183,10 @@ async fn a_gateway_face_is_not_rate_limited() {
 async fn per_route_rules_separate_budgets_by_path() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
-    let addr = boot(config(
-        "http://127.0.0.1:1",
+    let addr = boot(
+        config("http://127.0.0.1:1", node, vec![rule("login", 1, true)]),
         node,
-        vec![rule("login", 1, true)],
-    ), node)
+    )
     .await;
     let client = reqwest::Client::new();
     let login = format!("http://{addr}/login");

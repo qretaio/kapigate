@@ -474,7 +474,9 @@ async fn mock_kapi_advancing() -> std::net::SocketAddr {
             return Response::builder()
                 .status(200)
                 .header("content-type", "application/json")
-                .body(Body::from_stream(stream.map(Ok::<_, std::convert::Infallible>)))
+                .body(Body::from_stream(
+                    stream.map(Ok::<_, std::convert::Infallible>),
+                ))
                 .unwrap();
         }
         let body = json!({

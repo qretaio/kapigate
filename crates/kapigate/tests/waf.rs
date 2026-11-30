@@ -72,7 +72,10 @@ fn config(kapi: &str, _node: std::net::SocketAddr, rules: Vec<WafRule>) -> Gatew
 
 /// Boot a gateway whose table is seeded directly (no watch loop needed
 /// for the WAF seam — the router reads the table on every request).
-async fn boot(config: GatewayConfig, node: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<Gateway>) {
+async fn boot(
+    config: GatewayConfig,
+    node: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<Gateway>) {
     let gateway = Arc::new(Gateway::new(config, None));
     {
         let mut table = gateway.informer.table.write().await;

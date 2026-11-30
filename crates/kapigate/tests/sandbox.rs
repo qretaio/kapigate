@@ -5,8 +5,8 @@
 //! the only hand-named addition.
 
 use kapigate::config::{
-    CachePushConfig, DrainConfig, GatewayConfig, KapiConfig, ListenConfig,
-    RollConfig, SandboxConfig,
+    CachePushConfig, DrainConfig, GatewayConfig, KapiConfig, ListenConfig, RollConfig,
+    SandboxConfig,
 };
 
 fn config() -> GatewayConfig {
