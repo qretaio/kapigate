@@ -630,11 +630,7 @@ impl Table {
     /// binding. `None` = the route table does not know the host (404).
     /// `Some((resolved, None))` = the route matches but no node
     /// answers (no Running pod, no default node, no address — 503).
-    pub fn resolve(
-        &self,
-        host: &str,
-        path: &str,
-    ) -> Option<(Resolved, Option<String>)> {
+    pub fn resolve(&self, host: &str, path: &str) -> Option<(Resolved, Option<String>)> {
         // The live index takes the TARGET URL: the exact-host filter
         // (the pattern side folded at build; the request side arrives
         // folded from the serving entry) AND the path-prefix predicate
@@ -1070,11 +1066,7 @@ fn service_row(object: &serde_json::Value) -> Option<(String, String, String)> {
     let ip = object
         .pointer("/spec/clusterIP")
         .and_then(Value::as_str)
-        .or_else(|| {
-            object
-                .pointer("/spec/clusterIPs/0")
-                .and_then(Value::as_str)
-        })
+        .or_else(|| object.pointer("/spec/clusterIPs/0").and_then(Value::as_str))
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))?;
     let port = object
         .pointer("/spec/ports/0/port")
@@ -1201,8 +1193,7 @@ mod tests {
     fn the_longest_route_wins_and_names_the_node() {
         let t = seed();
         let resolve = |t: &Table, host: &str, path: &str| {
-            t.resolve(host, path)
-                .map(|(r, addr)| (r.node, addr))
+            t.resolve(host, path).map(|(r, addr)| (r.node, addr))
         };
         // The bare host and the deep prefix both match; the deeper
         // pattern's specificity sorts first — the node answers either.
@@ -1229,16 +1220,12 @@ mod tests {
         );
         // No pods, no default node: the route matches but no node
         // answers — the gateway's honest 503, never a 404.
-        let (r, addr) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, addr) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.app, "orders");
         assert_eq!(r.node, None);
         assert_eq!(addr, None);
         // No pod and no Service: the route is known but serves nothing.
-        let (r, addr) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, addr) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.node, None);
         assert_eq!(addr, None);
     }
@@ -1268,9 +1255,7 @@ mod tests {
             &hr("orders", &["orders.example.com"]),
         );
         // The route MATCHES (the table knows it) but no node answers.
-        let (r, addr) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, addr) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.app, "orders");
         assert_eq!(r.node, None);
         assert_eq!(addr, None);
@@ -1296,9 +1281,7 @@ mod tests {
                            "hashes": {"index.html": "abc"}, "headerRules": []}
             }),
         );
-        let (r, _) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, _) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.image.as_deref(), Some("ghcr.io/qretaio/orders:sha"));
         let spec = r
             .assets
@@ -1351,9 +1334,7 @@ mod tests {
                 "status": {"publicPaths": {"index.html": 3}}
             }),
         );
-        let (r, _) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, _) = t.resolve("orders.example.com", "/").unwrap();
         let binding = r.assets_only_apps.expect("the CR joined by app name");
         assert_eq!(binding.http_route_ref, None);
         assert_eq!(binding.volume.as_deref(), Some("orders-vol"));
@@ -1374,13 +1355,9 @@ mod tests {
             "ADDED",
             &hr("bare", &["bare.example.com"]),
         );
-        let (r, _) = t
-            .resolve("echo.example.com", "/ws")
-            .unwrap();
+        let (r, _) = t.resolve("echo.example.com", "/ws").unwrap();
         assert_eq!(r.app, "echo");
-        let (r, _) = t
-            .resolve("bare.example.com", "/")
-            .unwrap();
+        let (r, _) = t.resolve("bare.example.com", "/").unwrap();
         assert_eq!(r.app, "bare");
     }
 
@@ -1388,32 +1365,22 @@ mod tests {
     fn replace_relists_a_family_wholesale() {
         let mut t = seed();
         t.replace(Family::Httproutes, &[hr("fresh", &["fresh.example.com"])]);
-        assert!(
-            t.resolve("orders.example.com", "/")
-                .is_none()
-        );
+        assert!(t.resolve("orders.example.com", "/").is_none());
         // The fresh app has no pods yet: the default node takes it.
-        assert!(
-            t.resolve("fresh.example.com", "/")
-                .is_some()
-        );
+        assert!(t.resolve("fresh.example.com", "/").is_some());
     }
 
     #[test]
     fn the_cache_scope_needs_a_fingerprint() {
         let mut t = seed();
         // No fingerprint stamped yet: the consult is inert.
-        let (r, _) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, _) = t.resolve("orders.example.com", "/").unwrap();
         assert!(r.cache_scope().is_none());
         // The annotation stamps it and the scope takes FR-081's shape.
         let mut r = hr("orders", &["orders.example.com"]);
         r["metadata"]["annotations"] = json!({"kapi.qreta.io/fingerprint": "fp-7"});
         t.apply(Family::Httproutes, "MODIFIED", &r);
-        let (r, _) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, _) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.cache_scope().as_deref(), Some("acme/orders/fp-7"));
     }
 
@@ -1695,9 +1662,7 @@ mod tests {
         probes: &[(&str, &str)],
     ) {
         for (host, path) in probes {
-            let got = t
-                .resolve(host, path)
-                .map(|(r, _)| (r.org, r.app));
+            let got = t.resolve(host, path).map(|(r, _)| (r.org, r.app));
             assert_eq!(
                 got,
                 linear_scan(rows, host, path),
@@ -1761,9 +1726,7 @@ mod tests {
             ],
         );
         // The tie-break named the org with the pod: the node answers.
-        let (r, addr) = t
-            .resolve("orders.example.com", "/x")
-            .unwrap();
+        let (r, addr) = t.resolve("orders.example.com", "/x").unwrap();
         assert_eq!(
             (r.org.as_str(), r.node.as_deref(), addr.as_deref()),
             ("acme", Some("node-a"), None)
@@ -1778,9 +1741,7 @@ mod tests {
         );
         rows[0].2 = ["orders.example.com/api"].as_slice();
         assert_index_equals_scan(&t, &rows, &[("orders.example.com", "/x")]);
-        let (r, addr) = t
-            .resolve("orders.example.com", "/x")
-            .unwrap();
+        let (r, addr) = t.resolve("orders.example.com", "/x").unwrap();
         assert_eq!(
             (r.org.as_str(), r.node.is_none(), addr.is_none()),
             ("beta", true, true)
@@ -1832,14 +1793,9 @@ mod tests {
         );
         // The REQUEST host stays as-given: a mixed-case request host
         // misses exactly as the matcher's own law demands.
-        assert!(
-            t.resolve("Fresh.Example.COM", "/")
-                .is_none()
-        );
+        assert!(t.resolve("Fresh.Example.COM", "/").is_none());
         // No pod means no serving node; a default node is not a backend.
-        let (r, _) = t
-            .resolve("fresh.example.com", "/")
-            .unwrap();
+        let (r, _) = t.resolve("fresh.example.com", "/").unwrap();
         assert_eq!(r.node.as_deref(), None);
     }
 
@@ -1854,9 +1810,7 @@ mod tests {
             "ADDED",
             &hr("orders", &["orders.example.com"]),
         );
-        let (r, _addr) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, _addr) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.org.as_str(), "acme");
         t.apply(
             Family::Nodes,
@@ -1866,9 +1820,7 @@ mod tests {
                 "status": {"addresses": [{"type": "InternalIP", "address": "192.168.1.9:80"}]}
             }),
         );
-        let (_, addr) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (_, addr) = t.resolve("orders.example.com", "/").unwrap();
         assert!(addr.is_none(), "a node address is never a backend");
         t.apply(
             Family::Pods,
@@ -1880,9 +1832,7 @@ mod tests {
                 "status": {"phase": "Running"}
             }),
         );
-        let (r, addr) = t
-            .resolve("orders.example.com", "/")
-            .unwrap();
+        let (r, addr) = t.resolve("orders.example.com", "/").unwrap();
         assert_eq!(r.node.as_deref(), Some("node-a"));
         assert!(addr.is_none(), "no Service => no backend address");
     }
