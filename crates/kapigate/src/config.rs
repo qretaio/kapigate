@@ -26,16 +26,6 @@ pub struct GatewayConfig {
     /// `kapi gateway` subcommand refuses a config without one.
     #[serde(default)]
     pub kapi: Option<KapiConfig>,
-    /// The node address map (`[nodes]`): node name -> serving address
-    /// (`host:port` of the node's private listener). The override and
-    /// the fallback for nodes whose kapi row names no address yet (the
-    /// kubelet's row stamps the kapi URL in `spec.endpoint` today).
-    #[serde(default)]
-    pub nodes: std::collections::BTreeMap<String, String>,
-    /// The default node (`[defaults] node`): the address a route with
-    /// no Running pod takes (scale-to-zero — no pods to name a node).
-    #[serde(default)]
-    pub defaults: DefaultsConfig,
     /// The drain posture (`[drain] timeout_secs`): the shutdown
     /// barrier's budget for in-flight requests. Absent = wait forever
     /// (graceful-handover's default law); `Some(n)` forces the outcome
@@ -210,13 +200,6 @@ pub struct DrainConfig {
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct DefaultsConfig {
-    /// The node NAME a pod-less route serves through.
-    #[serde(default)]
-    pub node: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct CachePushConfig {
     pub token: String,
@@ -265,23 +248,14 @@ impl GatewayConfig {
         Ok(())
     }
 
-    /// The serving address for a node name: the config map first, then
-    /// the node row's own stamp (`status.addresses`, the k8s shape the
-    /// kubelet may carry later), else `None` (the route 503s).
-    pub fn node_addr(&self, node: &str, row_addresses: Option<&[String]>) -> Option<String> {
-        if let Some(addr) = self.nodes.get(node) {
-            return Some(addr.clone());
-        }
-        row_addresses.and_then(|list| list.first().cloned())
-    }
-
     /// The network grants this config's posture needs, derived (the
     /// kapi.spec EDGE-FR-015 law: the policy is derived, never
-    /// hand-listed): the listen port in the bind set; every node-map
-    /// port, TLS 443 and the config's `extra_connect` in the connect
-    /// set. The embedded arm (`kapi server --with-gateway`) folds these
-    /// into kapi's own policy; the standalone subcommand applies them
-    /// through this crate's sandbox.
+    /// hand-listed): the listen port in the bind set; DNS 53, the
+    /// Service backend port 80, TLS 443 and the config's
+    /// `extra_connect` in the connect set. The embedded arm
+    /// (`kapi server --with-gateway`) folds these into kapi's own
+    /// policy; the standalone subcommand applies them through this
+    /// crate's sandbox.
     #[must_use]
     pub fn network_grants(&self) -> (Vec<u16>, Vec<u16>) {
         let mut binds = Vec::new();
@@ -294,11 +268,8 @@ impl GatewayConfig {
             binds.push(port);
         }
         let mut connects: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
-        for addr in self.nodes.values() {
-            if let Some(port) = crate::sandbox::port_of(addr) {
-                connects.insert(port);
-            }
-        }
+        connects.insert(53);
+        connects.insert(80);
         connects.insert(443);
         connects.extend(self.sandbox.extra_connect.iter().copied());
         (binds, connects.into_iter().collect())

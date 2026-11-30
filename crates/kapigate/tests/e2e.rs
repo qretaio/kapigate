@@ -16,6 +16,16 @@ use tokio_stream::StreamExt;
 use kapigate::config::{CachePushConfig, GatewayConfig, KapiConfig, ListenConfig};
 use kapigate::server::Gateway;
 
+/// A core/v1 Service pointing at the mock node — the gateway's only
+/// backend address after the node-fallback removal.
+fn svc(name: &str, node: std::net::SocketAddr) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": name, "namespace": "acme"},
+        "spec": {"clusterIP": node.ip().to_string(), "ports": [{"port": node.port()}]}
+    })
+}
+
 /// An app-shaped route seed as a typed HttpRoute body.
 fn hr(name: &str, routes: &[&str]) -> Value {
     let mut hostnames = Vec::new();
@@ -213,7 +223,7 @@ async fn mock_node(hits: Arc<std::sync::atomic::AtomicUsize>) -> std::net::Socke
     addr
 }
 
-fn gateway_config(kapi: std::net::SocketAddr, node: std::net::SocketAddr) -> GatewayConfig {
+fn gateway_config(kapi: std::net::SocketAddr, _node: std::net::SocketAddr) -> GatewayConfig {
     GatewayConfig {
         listen: ListenConfig {
             addr: "127.0.0.1:0".to_owned(),
@@ -223,10 +233,6 @@ fn gateway_config(kapi: std::net::SocketAddr, node: std::net::SocketAddr) -> Gat
         kapi: Some(KapiConfig {
             url: format!("http://{kapi}"),
         }),
-        nodes: [("node-a".to_owned(), format!("{node}"))]
-            .into_iter()
-            .collect(),
-        defaults: Default::default(),
         registry: Default::default(),
         cache_push: Some(CachePushConfig {
             token: "push-secret".to_owned(),
@@ -280,6 +286,7 @@ async fn the_gateway_serves_the_full_seam() {
     let (kapi_addr, _events) = mock_kapi(vec![
         ("httproutes".to_owned(), app_row),
         ("pods".to_owned(), pod_row),
+        ("services".to_owned(), svc("orders", node_addr)),
     ])
     .await;
     let config = gateway_config(kapi_addr, node_addr);
@@ -436,6 +443,7 @@ async fn wafrule_crs_from_the_watch_validate_real_requests() {
     let (kapi_addr, events) = mock_kapi(vec![
         ("httproutes".to_owned(), app_row),
         ("pods".to_owned(), pod_row),
+        ("services".to_owned(), svc("orders", node_addr)),
         ("wafrules".to_owned(), scanner_cr.clone()),
     ])
     .await;
@@ -619,7 +627,7 @@ async fn the_asset_store_pulls_and_serves_the_tree() {
         fingerprint: None,
         image: Some(image.clone()),
         assets: Some(spec.clone()),
-        assets_only_app: None,
+        assets_only_apps: None,
     };
     let resp = store
         .serve(
@@ -713,6 +721,7 @@ async fn the_drain_waits_in_flight_requests_out() {
                 "status": {"phase": "Running"}
             }),
         ),
+        ("services".to_owned(), svc("orders", node_addr)),
     ])
     .await;
     let mut config = gateway_config(kapi_addr, node_addr);

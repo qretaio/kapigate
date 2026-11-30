@@ -31,6 +31,14 @@ use wirefilter::{ExecutionContext, Filter, Scheme};
 /// is below this check).
 pub const PRIVATE_PATH_PREFIXES: &[&str] = &["/__private/", "/__internal/"];
 
+/// Any path segment beginning with `__` is reserved for node-internal
+/// faces (admin, private RPCs, debug) and is never served through the
+/// public gateway — at any depth. This is the `*/__*/` filter: it covers
+/// `/__admin/x` and `/foo/__admin/x` alike, so a new internal verb cannot
+/// leak by being nested under a public prefix. Like the explicit prefixes
+/// above, it is built into the WAF law and cannot be disabled by config.
+pub const PRIVATE_SEGMENT_PREFIX: &str = "__";
+
 /// The `x-qreta-waf` rule name stamped on a reserved-prefix block.
 pub const PRIVATE_PATH_RULE: &str = "reserved-private-path";
 
@@ -101,9 +109,13 @@ const DENIED_FILE_SUFFIXES: &[&str] = &[
 /// through while its children are blocked.
 #[must_use]
 pub fn is_private_prefix(path: &str) -> bool {
-    PRIVATE_PATH_PREFIXES.iter().any(|prefix| {
+    let explicit = PRIVATE_PATH_PREFIXES.iter().any(|prefix| {
         path.starts_with(prefix) || path == prefix.strip_suffix('/').expect("prefix ends in /")
-    })
+    });
+    explicit
+        || path
+            .split('/')
+            .any(|segment| segment.starts_with(PRIVATE_SEGMENT_PREFIX))
 }
 
 /// True when the last segment of `path` is an env/secret file. Covers the
@@ -714,6 +726,10 @@ mod tests {
             "/__private",
             "/__internal/debug",
             "/__internal",
+            "/__admin",
+            "/__admin/health",
+            "/foo/__admin/create-org",
+            "/api/__internal/x",
         ] {
             let verdict = rules.evaluate(&request("GET", path, "curl/8"));
             let WafVerdict::Block {
@@ -743,7 +759,10 @@ mod tests {
     fn ordinary_paths_are_unaffected() {
         assert!(!is_private_path("/"));
         assert!(!is_private_path("/api/inbox"));
-        assert!(!is_private_path("/__privateish/thing"));
+        // Any `__` segment is reserved now (the `*/__*/` filter), including
+        // lookalikes like `/__privateish` — use a non-`__` near-miss here.
+        assert!(!is_private_path("/privateish/thing"));
+        assert!(is_private_path("/__privateish/thing"));
         assert!(!is_private_path("/environment")); // not `env.*`
         assert!(!is_private_path("/api/envelope")); // not `env.*`
         // The WebAuthn credential API is a route, not a leaked file.

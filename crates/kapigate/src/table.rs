@@ -101,6 +101,11 @@ pub enum Family {
     /// (the asset store's per-app pulls, the kubelet's child env)
     /// resolve through [`Table::registry_auth`].
     Secrets,
+    /// Core v1 Services: their `spec.clusterIP` is the gateway's
+    /// preferred backend address for an HTTPRoute's backendRef. A Pod's
+    /// node stamp is a transport hop (and on a shared host node points
+    /// at the wrong port); the Service is the stable k8s backend.
+    Services,
     /// Typed AssetsOnlyApp CRs (kapi.qreta.io): a public/ virtual FS and
     /// an optional HTTPRoute backend. Consulted BEFORE the HTTPRoute
     /// fallback for every request path.
@@ -131,6 +136,7 @@ impl Family {
             Self::Nodes => "nodes",
             Self::Kapinodes => "kapinodes",
             Self::Secrets => "secrets",
+            Self::Services => "services",
             Self::AssetsOnlyApp => "assetsonlyapps",
             Self::LegacyPublicAssets => "publicassets",
             Self::FunctionApps => "functionapps",
@@ -147,6 +153,7 @@ impl Family {
             Self::Pods => "/api/v1/pods".to_owned(),
             Self::Nodes => "/api/v1/nodes".to_owned(),
             Self::Secrets => "/api/v1/secrets".to_owned(),
+            Self::Services => "/api/v1/services".to_owned(),
             Self::Httproutes => "/apis/gateway.networking.k8s.io/v1/httproutes".to_owned(),
             Self::WafRules => format!(
                 "/apis/{}/{}",
@@ -224,6 +231,9 @@ struct AppEntry {
     /// AssetsOnlyApp CR's `httpRouteRef` joins against any of them so
     /// sibling HTTPRoutes for the same backend never clobber one another.
     route_names: BTreeSet<String>,
+    /// Namespace of the backendRef Service (may differ from the route
+    /// namespace for a shared-node backend like wisolate).
+    backend_ns: Option<String>,
 }
 
 /// The table. BTreeMap/BTreeSet everywhere: the resolution tie-break is
@@ -237,6 +247,11 @@ pub struct Table {
     pods: BTreeMap<(String, String), BTreeSet<String>>,
     /// node name -> the row's own address stamp (`status.addresses`).
     node_rows: BTreeMap<String, Vec<String>>,
+    /// (namespace, service name) -> `spec.clusterIP:port` (the first
+    /// Service port). Consulted BEFORE the pod-node stamp when resolving
+    /// an HTTPRoute backend: the Service is the stable k8s address, the
+    /// node is only a transport hop.
+    services: BTreeMap<(String, String), String>,
     /// The live route index (vennDB) — derived from `routes` by every
     /// route-family delta, consulted by `resolve` with the target url
     /// (host + path-prefix predicate). Never an input of its own.
@@ -377,8 +392,11 @@ impl Table {
             Family::Pods => self.pods.clear(),
             Family::Nodes => self.node_rows.clear(),
             Family::Secrets => self.secrets.clear(),
+            Family::Services => self.services.clear(),
             Family::AssetsOnlyApp | Family::LegacyPublicAssets => self.assets_only_apps.clear(),
-            Family::FunctionApps => self.routes.clear(),
+            // FunctionApps share the routes map with Httproutes; clearing
+            // it here would wipe HTTPRoute-derived routes on every re-list.
+            Family::FunctionApps => {}
             Family::WafRules => self.waf_rules.clear(),
             Family::RateLimits => self.rate_limits.clear(),
             Family::Kapinodes => return,
@@ -442,6 +460,30 @@ impl Table {
                 };
                 self.secrets.insert((namespace, name), object.clone());
             }
+            Family::Services => {
+                // A headless/deleted Service drops its entry so the
+                // pod-node fallback applies again.
+                let key = (
+                    object
+                        .pointer("/metadata/namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    object
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                match service_row(object) {
+                    Some((namespace, name, cluster_ip)) => {
+                        self.services.insert((namespace, name), cluster_ip);
+                    }
+                    None => {
+                        self.services.remove(&key);
+                    }
+                }
+            }
             Family::AssetsOnlyApp | Family::LegacyPublicAssets => {
                 let Some((org, name, binding)) = assets_only_app_row(object) else {
                     return;
@@ -495,6 +537,11 @@ impl Table {
             Family::Secrets => {
                 if let Some((namespace, name)) = secret_row(object) {
                     self.secrets.remove(&(namespace, name));
+                }
+            }
+            Family::Services => {
+                if let Some((namespace, name, _)) = service_row(object) {
+                    self.services.remove(&(namespace, name));
                 }
             }
             Family::AssetsOnlyApp | Family::LegacyPublicAssets => {
@@ -587,8 +634,6 @@ impl Table {
         &self,
         host: &str,
         path: &str,
-        node_addr: impl Fn(&str, Option<&[String]>) -> Option<String>,
-        default_node: Option<&str>,
     ) -> Option<(Resolved, Option<String>)> {
         // The live index takes the TARGET URL: the exact-host filter
         // (the pattern side folded at build; the request side arrives
@@ -624,30 +669,21 @@ impl Table {
         }
         let (org, app) = best?.1;
         let entry = self.routes.get(&(org.to_owned(), app.to_owned()))?;
-        // First Running pod's node wins (deterministic BTreeSet order);
-        // no pods at all takes the default node (scale-to-zero); no
-        // node at all leaves the route known and the backend absent.
-        let node_choice: Option<(String, Option<Vec<String>>)> = self
+        // The serving node is diagnostic only: it names where the pod
+        // runs, never an address to forward to.
+        let node = self
             .pods
             .get(&(org.to_owned(), app.to_owned()))
-            .and_then(|set| set.iter().next().cloned())
-            .map(|node| {
-                let addrs = self.node_rows.get(&node).cloned();
-                (node, addrs)
-            })
-            .or_else(|| {
-                default_node.map(|node| {
-                    let addrs = self.node_rows.get(node).cloned();
-                    (node.to_owned(), addrs)
-                })
-            });
-        let (node, addr) = match node_choice {
-            Some((node, addrs)) => {
-                let addr = node_addr(&node, addrs.as_deref());
-                (Some(node), addr)
-            }
-            None => (None, None),
-        };
+            .and_then(|set| set.iter().next().cloned());
+        // The Service ClusterIP:port is the ONLY backend address. The
+        // HTTPRoute backendRef name is the `app` key (see httproute_row),
+        // and kapi names the Service after it. No Service => no backend
+        // (503); a pod's node stamp is never a substitute.
+        let service_ns = entry.backend_ns.as_deref().unwrap_or(org);
+        let addr = self
+            .services
+            .get(&(service_ns.to_owned(), app.to_owned()))
+            .cloned();
         // The AssetsOnlyApp join: a CR in this org whose http_route_ref
         // names this HttpRoute (or whose name is the app) binds the
         // public/ tree consulted BEFORE the route's backend.
@@ -909,9 +945,13 @@ fn rate_limit_row(
 /// gateway builds on route manifests only; asset pulls resolve through
 /// the controller's own path.
 /// A FunctionApp instance -> (org, app, route entry). `spec.routes` are
-/// "host/path" strings; patterns come straight from them. No backendRef:
-/// kapigate routes to the node (the backend circle) via its default node.
-fn function_app_row(family: Family, object: &serde_json::Value) -> Option<(String, String, AppEntry)> {
+/// "host/path" strings; patterns come straight from them. Resolution
+/// still requires a Service whose name matches `app` (the backendRef
+/// contract) — there is no node-address fallback.
+fn function_app_row(
+    family: Family,
+    object: &serde_json::Value,
+) -> Option<(String, String, AppEntry)> {
     let org = object.pointer("/metadata/namespace")?.as_str()?.to_owned();
     let name = object.pointer("/metadata/name")?.as_str()?.to_owned();
     let routes = object.get("spec")?.get("routes")?.as_array()?;
@@ -922,24 +962,40 @@ fn function_app_row(family: Family, object: &serde_json::Value) -> Option<(Strin
             Some((h, p)) => (h.to_owned(), format!("/{}", p)),
             None => (r.to_owned(), "/".to_owned()),
         };
-        if !hostnames.contains(&host) { hostnames.push(host); }
-        if !patterns.contains(&path) { patterns.push(path); }
+        if !hostnames.contains(&host) {
+            hostnames.push(host);
+        }
+        if !patterns.contains(&path) {
+            patterns.push(path);
+        }
     }
-    if patterns.is_empty() { return None; }
-    Some((org, name.clone(), AppEntry {
-        family,
-        patterns,
-        fingerprint: None,
-        route_names: std::collections::BTreeSet::from([name]),
-    }))
+    if patterns.is_empty() {
+        return None;
+    }
+    Some((
+        org,
+        name.clone(),
+        AppEntry {
+            family,
+            patterns,
+            fingerprint: None,
+            route_names: std::collections::BTreeSet::from([name]),
+            backend_ns: None,
+        },
+    ))
 }
 fn httproute_row(family: Family, object: &serde_json::Value) -> Option<(String, String, AppEntry)> {
     let org = object.pointer("/metadata/namespace")?.as_str()?.to_owned();
-    let app = object
-        .pointer("/spec/rules/0/backendRefs/0/name")
+    let backend = object.pointer("/spec/rules/0/backendRefs/0");
+    let app = backend
+        .and_then(|b| b.get("name"))
         .and_then(Value::as_str)
         .or_else(|| object.pointer("/metadata/name")?.as_str())?
         .to_owned();
+    let backend_ns = backend
+        .and_then(|b| b.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     // Asset data no longer rides the route as an annotation — it lives
     // in a typed AssetsOnlyApp CR. The route's metadata.name is the join
     // key a CR's httpRouteRef names.
@@ -956,6 +1012,7 @@ fn httproute_row(family: Family, object: &serde_json::Value) -> Option<(String, 
             .and_then(Value::as_str)
             .map(str::to_owned),
         route_names,
+        backend_ns,
     };
     let hosts: Vec<&str> = object
         .pointer("/spec/hostnames")
@@ -1000,6 +1057,30 @@ fn pod_row(object: &serde_json::Value) -> Option<(String, String, String)> {
         .and_then(|p| p.as_str())
         .unwrap_or("Pending");
     (phase == "Running").then_some((org, app, node))
+}
+
+/// A Service row: (namespace, name, `clusterIP:port`). The gateway's
+/// forward URL needs a `host:port`; the Service port (first `spec.ports`
+/// entry) supplies it, defaulting to 80 when absent. Only a real
+/// ClusterIP counts — `None`/`"None"` (headless) falls back to the
+/// pod-node stamp. `spec.clusterIPs[0]` is the k8s-shaped alternative.
+fn service_row(object: &serde_json::Value) -> Option<(String, String, String)> {
+    let namespace = object.pointer("/metadata/namespace")?.as_str()?.to_owned();
+    let name = object.pointer("/metadata/name")?.as_str()?.to_owned();
+    let ip = object
+        .pointer("/spec/clusterIP")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            object
+                .pointer("/spec/clusterIPs/0")
+                .and_then(Value::as_str)
+        })
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))?;
+    let port = object
+        .pointer("/spec/ports/0/port")
+        .and_then(Value::as_u64)
+        .unwrap_or(80);
+    Some((namespace, name, format!("{ip}:{port}")))
 }
 
 /// A node row: (name, status.addresses) — the k8s address shape the
@@ -1061,19 +1142,6 @@ mod tests {
         hr_ns("acme", name, routes)
     }
 
-    fn addr_map() -> impl Fn(&str, Option<&[String]>) -> Option<String> {
-        |node, row| {
-            if let Some(addr) = row.and_then(|l| l.first()) {
-                return Some(addr.clone());
-            }
-            match node {
-                "node-a" => Some("10.0.0.1:8080".to_owned()),
-                "node-b" => Some("10.0.0.2:8080".to_owned()),
-                _ => None,
-            }
-        }
-    }
-
     fn seed() -> Table {
         let mut t = Table::default();
         t.apply(
@@ -1095,17 +1163,52 @@ mod tests {
     }
 
     #[test]
+    fn service_cluster_ip_is_preferred_over_the_pod_node() {
+        let mut t = seed();
+        // The pod is on node-a (10.0.0.1:8080) but the Service's ClusterIP
+        // is the stable backend — on a shared node the pod's node stamp
+        // points at the wrong port.
+        t.apply(
+            Family::Services,
+            "ADDED",
+            &json!({
+                "metadata": {"name": "orders", "namespace": "acme"},
+                "spec": {"clusterIP": "10.86.0.42", "ports": [{"port": 80, "targetPort": 8080}]}
+            }),
+        );
+        let (resolved, addr) = t
+            .resolve("orders.example.com", "/api/v1/x")
+            .expect("route resolves");
+        assert_eq!(resolved.node.as_deref(), Some("node-a"));
+        assert_eq!(addr.as_deref(), Some("10.86.0.42:80"));
+
+        // A headless Service is ignored; no Service means no backend.
+        t.apply(
+            Family::Services,
+            "MODIFIED",
+            &json!({
+                "metadata": {"name": "orders", "namespace": "acme"},
+                "spec": {"clusterIP": "None"}
+            }),
+        );
+        let (_, addr) = t
+            .resolve("orders.example.com", "/api/v1/x")
+            .expect("route resolves");
+        assert!(addr.is_none(), "headless Service has no backend");
+    }
+
+    #[test]
     fn the_longest_route_wins_and_names_the_node() {
         let t = seed();
         let resolve = |t: &Table, host: &str, path: &str| {
-            t.resolve(host, path, addr_map(), None)
+            t.resolve(host, path)
                 .map(|(r, addr)| (r.node, addr))
         };
         // The bare host and the deep prefix both match; the deeper
         // pattern's specificity sorts first — the node answers either.
         assert_eq!(
             resolve(&t, "orders.example.com", "/api/v1/x"),
-            Some((Some("node-a".to_owned()), Some("10.0.0.1:8080".to_owned())))
+            Some((Some("node-a".to_owned()), None))
         );
         assert!(resolve(&t, "orders.example.com", "/x").is_some());
         assert_eq!(resolve(&t, "other.example.com", "/"), None);
@@ -1127,17 +1230,17 @@ mod tests {
         // No pods, no default node: the route matches but no node
         // answers — the gateway's honest 503, never a 404.
         let (r, addr) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert_eq!(r.app, "orders");
         assert_eq!(r.node, None);
         assert_eq!(addr, None);
-        // The default node takes it (scale-to-zero).
+        // No pod and no Service: the route is known but serves nothing.
         let (r, addr) = t
-            .resolve("orders.example.com", "/", addr_map(), Some("node-b"))
+            .resolve("orders.example.com", "/")
             .unwrap();
-        assert_eq!(r.node, Some("node-b".to_owned()));
-        assert_eq!(addr, Some("10.0.0.2:8080".to_owned()));
+        assert_eq!(r.node, None);
+        assert_eq!(addr, None);
     }
 
     #[test]
@@ -1153,7 +1256,7 @@ mod tests {
                 "status": {"phase": "Pending"}
             }),
         );
-        assert!(t.resolve("h", "/", addr_map(), None).is_none());
+        assert!(t.resolve("h", "/").is_none());
     }
 
     #[test]
@@ -1166,7 +1269,7 @@ mod tests {
         );
         // The route MATCHES (the table knows it) but no node answers.
         let (r, addr) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert_eq!(r.app, "orders");
         assert_eq!(r.node, None);
@@ -1194,7 +1297,7 @@ mod tests {
             }),
         );
         let (r, _) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert_eq!(r.image.as_deref(), Some("ghcr.io/qretaio/orders:sha"));
         let spec = r
@@ -1226,7 +1329,7 @@ mod tests {
                 "status": {"publicPaths": {"index.html": 3}}
             }),
         );
-        let (r, _) = t.resolve("drive.qreta.io", "/", addr_map(), None).unwrap();
+        let (r, _) = t.resolve("drive.qreta.io", "/").unwrap();
         assert_eq!(r.image.as_deref(), Some("ghcr.io/qretaio/drive:v1"));
         assert!(r.assets_only_apps.is_some());
     }
@@ -1249,7 +1352,7 @@ mod tests {
             }),
         );
         let (r, _) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         let binding = r.assets_only_apps.expect("the CR joined by app name");
         assert_eq!(binding.http_route_ref, None);
@@ -1272,11 +1375,11 @@ mod tests {
             &hr("bare", &["bare.example.com"]),
         );
         let (r, _) = t
-            .resolve("echo.example.com", "/ws", addr_map(), Some("node-a"))
+            .resolve("echo.example.com", "/ws")
             .unwrap();
         assert_eq!(r.app, "echo");
         let (r, _) = t
-            .resolve("bare.example.com", "/", addr_map(), Some("node-a"))
+            .resolve("bare.example.com", "/")
             .unwrap();
         assert_eq!(r.app, "bare");
     }
@@ -1286,12 +1389,12 @@ mod tests {
         let mut t = seed();
         t.replace(Family::Httproutes, &[hr("fresh", &["fresh.example.com"])]);
         assert!(
-            t.resolve("orders.example.com", "/", addr_map(), None)
+            t.resolve("orders.example.com", "/")
                 .is_none()
         );
         // The fresh app has no pods yet: the default node takes it.
         assert!(
-            t.resolve("fresh.example.com", "/", addr_map(), Some("node-a"))
+            t.resolve("fresh.example.com", "/")
                 .is_some()
         );
     }
@@ -1301,7 +1404,7 @@ mod tests {
         let mut t = seed();
         // No fingerprint stamped yet: the consult is inert.
         let (r, _) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert!(r.cache_scope().is_none());
         // The annotation stamps it and the scope takes FR-081's shape.
@@ -1309,23 +1412,56 @@ mod tests {
         r["metadata"]["annotations"] = json!({"kapi.qreta.io/fingerprint": "fp-7"});
         t.apply(Family::Httproutes, "MODIFIED", &r);
         let (r, _) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert_eq!(r.cache_scope().as_deref(), Some("acme/orders/fp-7"));
     }
 
     #[test]
+    fn the_auth_route_resolves() {
+        let mut t = Table::default();
+        let mut route = hr_ns("mgmt", "app-id-auth.qreta.io", &["auth.qreta.io"]);
+        route["spec"]["rules"][0]["backendRefs"][0]["name"] = json!("app-id");
+        t.apply(Family::Httproutes, "ADDED", &route);
+        t.apply(
+            Family::Nodes,
+            "ADDED",
+            &json!({
+                "metadata": {"name": "wisolate-node"},
+                "status": {"addresses": [{"type":"InternalIP","address":"127.0.0.1:8789"}]}
+            }),
+        );
+        t.apply(Family::Pods, "ADDED", &json!({
+            "metadata": {"name": "mgmt-app-id", "namespace": "mgmt", "labels": {"app":"app-id","org":"mgmt"}},
+            "spec": {"nodeName": "wisolate-node"},
+            "status": {"phase": "Running"}
+        }));
+        // No Service means the route resolves but has no backend address.
+        let (resolved, addr) = t.resolve("auth.qreta.io", "/").unwrap();
+        assert!(resolved.node.is_some(), "pod still names its node");
+        assert!(addr.is_none(), "no Service => no backend address");
+    }
+    #[test]
     fn a_backendless_route_uses_the_default_node() {
         let mut t = Table::default();
         let mut route = hr_ns("mgmt", "id-auth.qreta.io", &["auth.qreta.io"]);
-        route["spec"]["rules"][0].as_object_mut().unwrap().remove("backendRefs");
+        route["spec"]["rules"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("backendRefs");
         t.apply(Family::Httproutes, "ADDED", &route);
-        t.apply(Family::Nodes, "ADDED", &json!({
-            "metadata": {"name": "wisolate-node"},
-            "status": {"addresses": [{"type":"InternalIP","address":"127.0.0.1:8789"}]}
-        }));
-        let r = t.resolve("auth.qreta.io", "/auth/google/start", |_, row| row.and_then(|l| l.first()).cloned(), Some("wisolate-node"));
-        assert!(r.is_some(), "route must resolve");
+        t.apply(
+            Family::Nodes,
+            "ADDED",
+            &json!({
+                "metadata": {"name": "wisolate-node"},
+                "status": {"addresses": [{"type":"InternalIP","address":"127.0.0.1:8789"}]}
+            }),
+        );
+        // A backendless route resolves but has no Service address; the
+        // node row is never a substitute for kapi's Service model.
+        let (_, addr) = t.resolve("auth.qreta.io", "/auth/google/start").unwrap();
+        assert!(addr.is_none(), "no Service => no backend address");
     }
     #[test]
     fn a_node_row_address_serves_when_the_map_is_silent() {
@@ -1338,15 +1474,9 @@ mod tests {
                 "status": {"addresses": [{"type": "InternalIP", "address": "192.168.1.9:80"}]}
             }),
         );
-        let (_, addr) = t
-            .resolve(
-                "orders.example.com",
-                "/",
-                |_, row| row.and_then(|l| l.first()).cloned(),
-                None,
-            )
-            .unwrap();
-        assert_eq!(addr.as_deref(), Some("192.168.1.9:80"));
+        // A node address stamp is diagnostic, never a backend.
+        let (_, addr) = t.resolve("orders.example.com", "/").unwrap();
+        assert!(addr.is_none(), "node row address is not a backend");
     }
 
     #[test]
@@ -1566,7 +1696,7 @@ mod tests {
     ) {
         for (host, path) in probes {
             let got = t
-                .resolve(host, path, addr_map(), None)
+                .resolve(host, path)
                 .map(|(r, _)| (r.org, r.app));
             assert_eq!(
                 got,
@@ -1632,11 +1762,11 @@ mod tests {
         );
         // The tie-break named the org with the pod: the node answers.
         let (r, addr) = t
-            .resolve("orders.example.com", "/x", addr_map(), None)
+            .resolve("orders.example.com", "/x")
             .unwrap();
         assert_eq!(
             (r.org.as_str(), r.node.as_deref(), addr.as_deref()),
-            ("acme", Some("node-a"), Some("10.0.0.1:8080"))
+            ("acme", Some("node-a"), None)
         );
 
         // The modify drops acme's bare host: the shallow probe flips to
@@ -1649,7 +1779,7 @@ mod tests {
         rows[0].2 = ["orders.example.com/api"].as_slice();
         assert_index_equals_scan(&t, &rows, &[("orders.example.com", "/x")]);
         let (r, addr) = t
-            .resolve("orders.example.com", "/x", addr_map(), None)
+            .resolve("orders.example.com", "/x")
             .unwrap();
         assert_eq!(
             (r.org.as_str(), r.node.is_none(), addr.is_none()),
@@ -1703,14 +1833,14 @@ mod tests {
         // The REQUEST host stays as-given: a mixed-case request host
         // misses exactly as the matcher's own law demands.
         assert!(
-            t.resolve("Fresh.Example.COM", "/", addr_map(), None)
+            t.resolve("Fresh.Example.COM", "/")
                 .is_none()
         );
-        // The default node takes the podless fresh route (scale-to-zero).
+        // No pod means no serving node; a default node is not a backend.
         let (r, _) = t
-            .resolve("fresh.example.com", "/", addr_map(), Some("node-b"))
+            .resolve("fresh.example.com", "/")
             .unwrap();
-        assert_eq!(r.node.as_deref(), Some("node-b"));
+        assert_eq!(r.node.as_deref(), None);
     }
 
     #[test]
@@ -1725,7 +1855,7 @@ mod tests {
             &hr("orders", &["orders.example.com"]),
         );
         let (r, _addr) = t
-            .resolve("orders.example.com", "/", addr_map(), Some("node-b"))
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert_eq!(r.org.as_str(), "acme");
         t.apply(
@@ -1737,9 +1867,9 @@ mod tests {
             }),
         );
         let (_, addr) = t
-            .resolve("orders.example.com", "/", addr_map(), Some("node-b"))
+            .resolve("orders.example.com", "/")
             .unwrap();
-        assert_eq!(addr.as_deref(), Some("192.168.1.9:80"));
+        assert!(addr.is_none(), "a node address is never a backend");
         t.apply(
             Family::Pods,
             "ADDED",
@@ -1751,9 +1881,9 @@ mod tests {
             }),
         );
         let (r, addr) = t
-            .resolve("orders.example.com", "/", addr_map(), None)
+            .resolve("orders.example.com", "/")
             .unwrap();
         assert_eq!(r.node.as_deref(), Some("node-a"));
-        assert_eq!(addr.as_deref(), Some("10.0.0.1:8080"));
+        assert!(addr.is_none(), "no Service => no backend address");
     }
 }

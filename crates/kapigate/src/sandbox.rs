@@ -38,27 +38,20 @@ pub fn port_of(addr: &str) -> Option<u16> {
 /// pure derivation.
 #[must_use]
 pub fn policy(config: &crate::config::GatewayConfig) -> Policy {
-    // connect grants: the kapi coordinator, every configured node,
-    // DNS + TLS for the asset pulls, and any gateway-backend ports the
-    // rows may name ([sandbox] extra_connect).
-    let mut connect: BTreeSet<u16> = BTreeSet::from([53, 443]);
+    // connect grants: DNS, TLS, the Service backend port, the kapi
+    // coordinator, and any extra ports the operator names.
+    // The gateway forwards to the HTTPRoute backendRef's Service
+    // ClusterIP on the Service port. The shared wisolate Service is
+    // port 80; without this grant a Linux (Landlock) gateway denies
+    // every backend forward. macOS yields the face sandbox, which is
+    // why this only bites there.
+    let mut connect: BTreeSet<u16> = BTreeSet::from([53, 80, 443]);
     if let Some(kapi) = &config.kapi
         && let Some(p) = port_of(
             kapi.url
                 .trim_start_matches("http://")
                 .trim_start_matches("https://"),
         )
-    {
-        connect.insert(p);
-    }
-    for addr in config.nodes.values() {
-        if let Some(p) = port_of(addr) {
-            connect.insert(p);
-        }
-    }
-    if let Some(default_node) = &config.defaults.node
-        && let Some(addr) = config.nodes.get(default_node)
-        && let Some(p) = port_of(addr)
     {
         connect.insert(p);
     }

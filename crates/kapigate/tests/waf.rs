@@ -47,7 +47,7 @@ fn rule(name: &str, expression: &str) -> WafRule {
     }
 }
 
-fn config(kapi: &str, node: std::net::SocketAddr, rules: Vec<WafRule>) -> GatewayConfig {
+fn config(kapi: &str, _node: std::net::SocketAddr, rules: Vec<WafRule>) -> GatewayConfig {
     GatewayConfig {
         listen: ListenConfig {
             addr: "127.0.0.1:0".to_owned(),
@@ -56,10 +56,6 @@ fn config(kapi: &str, node: std::net::SocketAddr, rules: Vec<WafRule>) -> Gatewa
         kapi: Some(KapiConfig {
             url: kapi.to_owned(),
         }),
-        nodes: [("node-a".to_owned(), node.to_string())]
-            .into_iter()
-            .collect(),
-        defaults: Default::default(),
         drain: Default::default(),
         registry: Default::default(),
         cache_push: None,
@@ -76,7 +72,7 @@ fn config(kapi: &str, node: std::net::SocketAddr, rules: Vec<WafRule>) -> Gatewa
 
 /// Boot a gateway whose table is seeded directly (no watch loop needed
 /// for the WAF seam — the router reads the table on every request).
-async fn boot(config: GatewayConfig) -> (std::net::SocketAddr, Arc<Gateway>) {
+async fn boot(config: GatewayConfig, node: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<Gateway>) {
     let gateway = Arc::new(Gateway::new(config, None));
     {
         let mut table = gateway.informer.table.write().await;
@@ -101,6 +97,16 @@ async fn boot(config: GatewayConfig) -> (std::net::SocketAddr, Arc<Gateway>) {
                 "spec": {"nodeName": "node-a"}, "status": {"phase": "Running"}
             }),
         );
+        let (ip, port) = (node.ip().to_string(), node.port());
+        table.apply(
+            Family::Services,
+            "ADDED",
+            &json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": "orders", "namespace": "acme"},
+                "spec": {"clusterIP": ip, "ports": [{"port": port}]}
+            }),
+        );
     }
     let router = gateway.router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -121,7 +127,7 @@ async fn a_matching_rule_blocks_before_the_backend_sees_the_request() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
     let rules = vec![rule("no-scanners", r#"http.ua contains "sqlmap""#)];
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules)).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules), node).await;
 
     let client = reqwest::Client::new();
     let resp = client
@@ -146,7 +152,7 @@ async fn a_non_matching_rule_forwards_normally() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
     let rules = vec![rule("no-scanners", r#"http.ua contains "sqlmap""#)];
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules)).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules), node).await;
 
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/products"))
@@ -170,7 +176,7 @@ async fn method_path_query_and_ip_rules_all_fire() {
         rule("query-token", r#"http.query contains "token=""#),
         rule("bad-source", r#"ip.addr in {192.0.2.0/24}"#),
     ];
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules)).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules), node).await;
     let client = reqwest::Client::new();
 
     // The loopback client IP doesn't match `bad-source`, so a plain GET
@@ -216,7 +222,7 @@ async fn the_gateway_faces_are_not_waf_filtered() {
     // An expression that blocks EVERYTHING — even this must not block
     // the operator's own health face.
     let rules = vec![rule("block-all", "tls or not tls")];
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules)).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules), node).await;
 
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/__gateway/health"))
@@ -236,7 +242,7 @@ async fn a_challenge_action_answers_503() {
     let node = mock_node(Arc::clone(&hits)).await;
     let mut challenge = rule("bot-check", r#"http.ua contains "curl""#);
     challenge.action = WafAction::Challenge;
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, vec![challenge])).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, vec![challenge]), node).await;
 
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/"))
@@ -256,7 +262,7 @@ async fn a_challenge_action_answers_503() {
 async fn a_watched_wafrule_cr_blocks_a_request() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
-    let (addr, gw) = boot(config("http://127.0.0.1:1", node, vec![])).await;
+    let (addr, gw) = boot(config("http://127.0.0.1:1", node, vec![]), node).await;
     {
         let mut table = gw.informer.table.write().await;
         table.apply(
@@ -290,7 +296,7 @@ async fn a_watched_wafrule_cr_blocks_a_request() {
 async fn a_wafrule_cr_added_after_boot_is_picked_up_live() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
-    let (addr, gw) = boot(config("http://127.0.0.1:1", node, vec![])).await;
+    let (addr, gw) = boot(config("http://127.0.0.1:1", node, vec![]), node).await;
     let client = reqwest::Client::new();
 
     // Before the CR lands the request is allowed.
@@ -334,7 +340,7 @@ async fn a_wafrule_cr_added_after_boot_is_picked_up_live() {
 async fn a_bad_wafrule_cr_keeps_the_last_good_ruleset() {
     let node = mock_node(Arc::new(AtomicUsize::new(0))).await;
     let rules = vec![rule("static-block", r#"http.ua contains "curl""#)];
-    let (addr, gw) = boot(config("http://127.0.0.1:1", node, rules)).await;
+    let (addr, gw) = boot(config("http://127.0.0.1:1", node, rules), node).await;
     {
         let mut table = gw.informer.table.write().await;
         table.apply(
@@ -368,7 +374,7 @@ async fn private_paths_are_blocked_and_the_ip_is_immediately_penalized() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
     // NO configured WAF rules — the built-in deny must still fire.
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, vec![])).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, vec![]), node).await;
     let client = reqwest::Client::new();
 
     // 1. A private-path probe is blocked with 404, stamped with the
@@ -432,7 +438,7 @@ async fn pow_challenge_is_issued_and_a_solution_bypasses_it() {
     };
     let pow_cfg = cfg.pow.clone();
     let cookie_name = cfg.pow.cookie.clone();
-    let (addr, _gw) = boot(cfg).await;
+    let (addr, _gw) = boot(cfg, node).await;
     let client = reqwest::Client::new();
 
     // 1. A bot gets the challenge page (200 HTML with JS), not a block.
@@ -488,7 +494,7 @@ async fn hardening_headers_are_stamped_on_every_response() {
     let node = mock_node(Arc::new(AtomicUsize::new(0))).await;
     let mut cfg = config("http://127.0.0.1:1", node, vec![]);
     cfg.hardening = HardeningConfig::default();
-    let (addr, _gw) = boot(cfg).await;
+    let (addr, _gw) = boot(cfg, node).await;
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/no-such-route"))
         .header("host", "unknown.example.com")
@@ -512,7 +518,7 @@ async fn hardening_headers_are_stamped_on_every_response() {
 async fn a_hardening_wafrule_cr_suppresses_frame_options() {
     let hits = Arc::new(AtomicUsize::new(0));
     let node = mock_node(Arc::clone(&hits)).await;
-    let (addr, gw) = boot(config("http://127.0.0.1:1", node, vec![])).await;
+    let (addr, gw) = boot(config("http://127.0.0.1:1", node, vec![]), node).await;
     {
         let mut table = gw.informer.table.write().await;
         table.apply(
@@ -582,7 +588,7 @@ async fn upstream_content_security_policy_is_preserved() {
 
     let mut cfg = config("http://127.0.0.1:1", node_addr, vec![]);
     cfg.hardening = HardeningConfig::default();
-    let (addr, _gw) = boot(cfg).await;
+    let (addr, _gw) = boot(cfg, node_addr).await;
     let resp = reqwest::Client::new()
         .get(format!("http://{addr}/app"))
         .header("host", "orders.example.com")
@@ -621,7 +627,7 @@ async fn hardening_rule_does_not_bypass_later_block_rule() {
         },
         rule("no-scanners", r#"http.ua contains "sqlmap""#),
     ];
-    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules)).await;
+    let (addr, _gw) = boot(config("http://127.0.0.1:1", node, rules), node).await;
 
     let blocked = reqwest::Client::new()
         .get(format!("http://{addr}/"))

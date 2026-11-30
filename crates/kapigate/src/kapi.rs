@@ -21,7 +21,7 @@ use crate::table::{Family, Table};
 /// reconciles its rows. Routes come ONLY from typed Gateway API
 /// HttpRoutes (built by the wisolate controller) — no app/worker
 /// families: kapi is blind to those kinds (the k8s model).
-pub const FAMILIES: [Family; 10] = [
+pub const FAMILIES: [Family; 11] = [
     Family::Httproutes,
     Family::FunctionApps,
     Family::AssetsOnlyApp,
@@ -32,6 +32,7 @@ pub const FAMILIES: [Family; 10] = [
     Family::Nodes,
     Family::Kapinodes,
     Family::Secrets,
+    Family::Services,
 ];
 
 /// kapi's resourceVersion rides either side of the JSON number/string

@@ -335,12 +335,7 @@ impl Gateway {
         // happens AFTER the guard drops.
         let (resolved, watched_waf, watched_waf_gen, watched_rates, watched_rates_gen) = {
             let table = self.informer.table.read().await;
-            let resolved = table.resolve(
-                &host,
-                &path,
-                |node, row| self.config.node_addr(node, row),
-                self.config.defaults.node.as_deref(),
-            );
+            let resolved = table.resolve(&host, &path);
             (
                 resolved,
                 table.waf_rules(),
@@ -380,7 +375,9 @@ impl Gateway {
                 .status(429)
                 .header(
                     "retry-after",
-                    crate::rate_state::PRIVATE_PATH_PENALTY_WINDOW.as_secs().to_string(),
+                    crate::rate_state::PRIVATE_PATH_PENALTY_WINDOW
+                        .as_secs()
+                        .to_string(),
                 )
                 .header("x-qreta-rate", "private-path-penalty")
                 .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -570,8 +567,8 @@ impl Gateway {
         }
         drop(table);
         let Some(addr) = addr else {
-            // The route matches but no node answers (no Running pod,
-            // no default node, no address): 503, the node never wakes.
+            // The route matches but its backendRef names no Service
+            // ClusterIP: 503, never a fabricated node address.
             return plain(503, "no node answers this route\n");
         };
 

@@ -5,7 +5,7 @@
 //! the only hand-named addition.
 
 use kapigate::config::{
-    CachePushConfig, DefaultsConfig, DrainConfig, GatewayConfig, KapiConfig, ListenConfig,
+    CachePushConfig, DrainConfig, GatewayConfig, KapiConfig, ListenConfig,
     RollConfig, SandboxConfig,
 };
 
@@ -18,15 +18,6 @@ fn config() -> GatewayConfig {
         kapi: Some(KapiConfig {
             url: "http://127.0.0.1:8643".to_owned(),
         }),
-        nodes: [
-            ("node-a".to_owned(), "127.0.0.1:8789".to_owned()),
-            ("backup-node".to_owned(), "10.0.0.7:9001".to_owned()),
-        ]
-        .into_iter()
-        .collect(),
-        defaults: DefaultsConfig {
-            node: Some("node-a".to_owned()),
-        },
         drain: DrainConfig {
             timeout_secs: Some(2),
         },
@@ -49,13 +40,13 @@ fn config() -> GatewayConfig {
     }
 }
 
-/// The connect grant is the DERIVED set: kapi, every node (the
-/// default's own lookup included), DNS, TLS, plus extra_connect.
+/// The connect grant is the DERIVED set: kapi, DNS 53, the Service
+/// backend port 80, TLS 443, plus extra_connect.
 #[test]
 fn the_connect_grant_names_every_port_the_config_talks_to() {
     let policy = kapigate::sandbox::policy(&config());
     let connect = policy.network.tcp_connect.clone().expect("an allow-list");
-    for port in [8643, 8789, 9001, 53, 443, 9901] {
+    for port in [8643, 53, 80, 443, 9901] {
         assert!(
             connect.contains(&port),
             "port {port} rides the derived grant: {connect:?}"
@@ -63,8 +54,22 @@ fn the_connect_grant_names_every_port_the_config_talks_to() {
     }
     assert_eq!(
         connect.len(),
-        6,
+        5,
         "no grant beyond the derived set: {connect:?}"
+    );
+}
+
+/// The gateway forwards to the HTTPRoute backendRef's Service ClusterIP
+/// on the Service port. Port 80 must be granted even when the config
+/// names no node: on Linux the sandbox would otherwise deny the only
+/// backend a route can name.
+#[test]
+fn the_service_backend_port_is_granted_without_a_node_map() {
+    let policy = kapigate::sandbox::policy(&config());
+    let connect = policy.network.tcp_connect.clone().expect("an allow-list");
+    assert!(
+        connect.contains(&80),
+        "the shared wisolate Service is port 80: {connect:?}"
     );
 }
 

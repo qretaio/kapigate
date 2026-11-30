@@ -34,6 +34,14 @@ fn pod(name: &str) -> Value {
     })
 }
 
+fn service(name: &str, node: std::net::SocketAddr) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": name, "namespace": "acme"},
+        "spec": {"clusterIP": node.ip().to_string(), "ports": [{"port": node.port()}]}
+    })
+}
+
 async fn mock_kapi(seed_rows: Vec<(String, Value)>) -> std::net::SocketAddr {
     let rows: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
         Arc::new(std::sync::Mutex::new(seed_rows));
@@ -85,7 +93,7 @@ async fn mock_kapi(seed_rows: Vec<(String, Value)>) -> std::net::SocketAddr {
     addr
 }
 
-fn gateway_config(kapi: std::net::SocketAddr, node: std::net::SocketAddr) -> GatewayConfig {
+fn gateway_config(kapi: std::net::SocketAddr, _node: std::net::SocketAddr) -> GatewayConfig {
     GatewayConfig {
         listen: ListenConfig {
             addr: "127.0.0.1:0".to_owned(),
@@ -95,10 +103,6 @@ fn gateway_config(kapi: std::net::SocketAddr, node: std::net::SocketAddr) -> Gat
         kapi: Some(KapiConfig {
             url: format!("http://{kapi}"),
         }),
-        nodes: [("node-a".to_owned(), format!("{node}"))]
-            .into_iter()
-            .collect(),
-        defaults: Default::default(),
         registry: Default::default(),
         cache_push: None,
         roll: Default::default(),
@@ -147,6 +151,7 @@ async fn concurrent_gets_coalesce_into_one_upstream_fetch() {
     let kapi_addr = mock_kapi(vec![
         ("httproutes".to_owned(), hr("orders", "orders.example.com")),
         ("pods".to_owned(), pod("orders")),
+        ("services".to_owned(), service("orders", node_addr)),
     ])
     .await;
     let gateway_addr = boot_gateway(gateway_config(kapi_addr, node_addr)).await;
@@ -218,6 +223,7 @@ async fn posts_are_never_coalesced() {
     let kapi_addr = mock_kapi(vec![
         ("httproutes".to_owned(), hr("orders", "orders.example.com")),
         ("pods".to_owned(), pod("orders")),
+        ("services".to_owned(), service("orders", node_addr)),
     ])
     .await;
     let gateway_addr = boot_gateway(gateway_config(kapi_addr, node_addr)).await;

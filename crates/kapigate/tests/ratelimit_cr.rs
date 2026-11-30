@@ -31,7 +31,7 @@ async fn mock_node(hits: Arc<AtomicUsize>) -> std::net::SocketAddr {
     addr
 }
 
-fn config(node: std::net::SocketAddr) -> GatewayConfig {
+fn config(_node: std::net::SocketAddr) -> GatewayConfig {
     GatewayConfig {
         listen: ListenConfig {
             addr: "127.0.0.1:0".to_owned(),
@@ -40,10 +40,6 @@ fn config(node: std::net::SocketAddr) -> GatewayConfig {
         kapi: Some(KapiConfig {
             url: "http://127.0.0.1:1".to_owned(),
         }),
-        nodes: [("node-a".to_owned(), node.to_string())]
-            .into_iter()
-            .collect(),
-        defaults: Default::default(),
         drain: Default::default(),
         registry: Default::default(),
         cache_push: None,
@@ -103,6 +99,18 @@ async fn boot_with_cr(cr: serde_json::Value) -> std::net::SocketAddr {
         );
         table.apply(Family::Pods, "ADDED", &pod("acme"));
         table.apply(Family::Pods, "ADDED", &pod("mgmt"));
+        for ns in ["acme", "mgmt"] {
+            table.apply(
+                Family::Services,
+                "ADDED",
+                &json!({
+                    "apiVersion": "v1", "kind": "Service",
+                    "metadata": {"name": "orders", "namespace": ns},
+                    "spec": {"clusterIP": node.ip().to_string(),
+                              "ports": [{"port": node.port()}]}
+                }),
+            );
+        }
         table.apply(Family::RateLimits, "ADDED", &cr);
     }
     let router = gateway.router();

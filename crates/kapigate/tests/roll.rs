@@ -33,8 +33,6 @@ fn gateway_config(
         kapi: Some(KapiConfig {
             url: format!("http://{kapi_addr}"),
         }),
-        nodes: Default::default(),
-        defaults: Default::default(),
         drain: DrainConfig {
             timeout_secs: Some(2),
         },

@@ -35,7 +35,7 @@ async fn mock_node(hits: Arc<AtomicUsize>) -> std::net::SocketAddr {
     addr
 }
 
-fn config(kapi_url: &str, node: std::net::SocketAddr, rules: Vec<RateLimitRule>) -> GatewayConfig {
+fn config(kapi_url: &str, _node: std::net::SocketAddr, rules: Vec<RateLimitRule>) -> GatewayConfig {
     GatewayConfig {
         listen: ListenConfig {
             addr: "127.0.0.1:0".to_owned(),
@@ -44,10 +44,6 @@ fn config(kapi_url: &str, node: std::net::SocketAddr, rules: Vec<RateLimitRule>)
         kapi: Some(KapiConfig {
             url: kapi_url.to_owned(),
         }),
-        nodes: [("node-a".to_owned(), node.to_string())]
-            .into_iter()
-            .collect(),
-        defaults: Default::default(),
         drain: Default::default(),
         registry: Default::default(),
         cache_push: None,
@@ -62,7 +58,7 @@ fn config(kapi_url: &str, node: std::net::SocketAddr, rules: Vec<RateLimitRule>)
     }
 }
 
-async fn boot(config: GatewayConfig) -> std::net::SocketAddr {
+async fn boot(config: GatewayConfig, node: std::net::SocketAddr) -> std::net::SocketAddr {
     let gateway = Arc::new(Gateway::new(config, None));
     {
         let mut table = gateway.informer.table.write().await;
@@ -85,6 +81,15 @@ async fn boot(config: GatewayConfig) -> std::net::SocketAddr {
                 "metadata": {"name": "acme-orders", "namespace": "acme",
                              "labels": {"app": "orders", "org": "acme"}},
                 "spec": {"nodeName": "node-a"}, "status": {"phase": "Running"}
+            }),
+        );
+        table.apply(
+            Family::Services,
+            "ADDED",
+            &json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": "orders", "namespace": "acme"},
+                "spec": {"clusterIP": node.ip().to_string(), "ports": [{"port": node.port()}]}
             }),
         );
     }
@@ -119,7 +124,7 @@ async fn a_client_past_its_budget_gets_429_and_never_reaches_the_node() {
         "http://127.0.0.1:1",
         node,
         vec![rule("per-client", 2, false)],
-    ))
+    ), node)
     .await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/");
@@ -159,7 +164,7 @@ async fn a_gateway_face_is_not_rate_limited() {
         "http://127.0.0.1:1",
         node,
         vec![rule("one", 1, false)],
-    ))
+    ), node)
     .await;
     let client = reqwest::Client::new();
     for _ in 0..3 {
@@ -180,7 +185,7 @@ async fn per_route_rules_separate_budgets_by_path() {
         "http://127.0.0.1:1",
         node,
         vec![rule("login", 1, true)],
-    ))
+    ), node)
     .await;
     let client = reqwest::Client::new();
     let login = format!("http://{addr}/login");
