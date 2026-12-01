@@ -234,6 +234,10 @@ struct AppEntry {
     /// Namespace of the backendRef Service (may differ from the route
     /// namespace for a shared-node backend like wisolate).
     backend_ns: Option<String>,
+    /// The backendRef Service NAME — the ClusterIP lookup key in the
+    /// resolve. A shared backend repeats across rows; the app key
+    /// above stays unique.
+    backend: Option<String>,
 }
 
 /// The table. BTreeMap/BTreeSet everywhere: the resolution tie-break is
@@ -671,15 +675,17 @@ impl Table {
             .pods
             .get(&(org.to_owned(), app.to_owned()))
             .and_then(|set| set.iter().next().cloned());
-        // The Service ClusterIP:port is the ONLY backend address. The
-        // HTTPRoute backendRef name is the `app` key (see httproute_row),
-        // and kapi names the Service after it. No Service => no backend
-        // (503); a pod's node stamp is never a substitute.
+        // The Service ClusterIP:port is the ONLY backend address,
+        // looked up by the backendRef's Service NAME (see httproute_row
+        // — the app key is the route's own name; the backend may be
+        // shared). No Service => no backend (503); a pod's node stamp
+        // is never a substitute.
         let service_ns = entry.backend_ns.as_deref().unwrap_or(org);
-        let addr = self
-            .services
-            .get(&(service_ns.to_owned(), app.to_owned()))
-            .cloned();
+        let addr = entry.backend.as_ref().and_then(|backend| {
+            self.services
+                .get(&(service_ns.to_owned(), backend.clone()))
+                .cloned()
+        });
         // The AssetsOnlyApp join: a CR in this org whose http_route_ref
         // names this HttpRoute (or whose name is the app) binds the
         // public/ tree consulted BEFORE the route's backend.
@@ -977,17 +983,24 @@ fn function_app_row(
             fingerprint: None,
             route_names: std::collections::BTreeSet::from([name]),
             backend_ns: None,
+            backend: None,
         },
     ))
 }
 fn httproute_row(family: Family, object: &serde_json::Value) -> Option<(String, String, AppEntry)> {
     let org = object.pointer("/metadata/namespace")?.as_str()?.to_owned();
     let backend = object.pointer("/spec/rules/0/backendRefs/0");
-    let app = backend
+    // THE APP KEY IS THE ROUTE'S OWN NAME, never the backendRef's
+    // Service name: a SHARED backend (every app's route points at the
+    // one wisolate Service) would collapse every app in the org onto
+    // one (org, app) table key — each route clobbering the last. The
+    // backendRef's Service name rides separately as `backend`, and the
+    // resolve looks the ClusterIP up by it.
+    let app = object.pointer("/metadata/name")?.as_str()?.to_owned();
+    let backend_name = backend
         .and_then(|b| b.get("name"))
         .and_then(Value::as_str)
-        .or_else(|| object.pointer("/metadata/name")?.as_str())?
-        .to_owned();
+        .map(str::to_owned);
     let backend_ns = backend
         .and_then(|b| b.get("namespace"))
         .and_then(Value::as_str)
@@ -1009,6 +1022,7 @@ fn httproute_row(family: Family, object: &serde_json::Value) -> Option<(String, 
             .map(str::to_owned),
         route_names,
         backend_ns,
+        backend: backend_name,
     };
     let hosts: Vec<&str> = object
         .pointer("/spec/hostnames")
@@ -1386,27 +1400,34 @@ mod tests {
 
     #[test]
     fn the_auth_route_resolves() {
+        // THE SHARED-BACKEND LAW: the route's app key is the route's own
+        // name, the backendRef names the SHARED wisolate Service, and
+        // the backend address is that Service's ClusterIP — found even
+        // though every app's route repeats the same backendRef name.
         let mut t = Table::default();
         let mut route = hr_ns("mgmt", "app-id-auth.qreta.io", &["auth.qreta.io"]);
-        route["spec"]["rules"][0]["backendRefs"][0]["name"] = json!("app-id");
+        route["spec"]["rules"][0]["backendRefs"][0]["name"] = json!("wisolate");
         t.apply(Family::Httproutes, "ADDED", &route);
-        t.apply(
-            Family::Nodes,
-            "ADDED",
-            &json!({
-                "metadata": {"name": "wisolate-node"},
-                "status": {"addresses": [{"type":"InternalIP","address":"127.0.0.1:8789"}]}
-            }),
-        );
-        t.apply(Family::Pods, "ADDED", &json!({
-            "metadata": {"name": "mgmt-app-id", "namespace": "mgmt", "labels": {"app":"app-id","org":"mgmt"}},
-            "spec": {"nodeName": "wisolate-node"},
-            "status": {"phase": "Running"}
-        }));
-        // No Service means the route resolves but has no backend address.
+        let svc = json!({
+            "metadata": {"name": "wisolate", "namespace": "mgmt"},
+            "spec": {"clusterIP": "10.43.0.7"}
+        });
+        t.apply(Family::Services, "ADDED", &svc);
         let (resolved, addr) = t.resolve("auth.qreta.io", "/").unwrap();
-        assert!(resolved.node.is_some(), "pod still names its node");
-        assert!(addr.is_none(), "no Service => no backend address");
+        assert_eq!(resolved.app, "app-id-auth.qreta.io", "app key = route name");
+        assert_eq!(addr.as_deref(), Some("10.43.0.7:80"));
+        // A SIBLING route for a DIFFERENT app pointing at the SAME
+        // backend must not clobber the first: both resolve, each with
+        // its own identity.
+        let mut other = hr_ns("mgmt", "mailer-mailer.qreta.io", &["mailer.qreta.io"]);
+        other["spec"]["rules"][0]["backendRefs"][0]["name"] = json!("wisolate");
+        t.apply(Family::Httproutes, "ADDED", &other);
+        let (resolved2, addr2) = t.resolve("mailer.qreta.io", "/").unwrap();
+        assert_eq!(resolved2.app, "mailer-mailer.qreta.io");
+        assert_eq!(addr2.as_deref(), Some("10.43.0.7:80"));
+        let (resolved1, addr1) = t.resolve("auth.qreta.io", "/").unwrap();
+        assert_eq!(resolved1.app, "app-id-auth.qreta.io");
+        assert_eq!(addr1.as_deref(), Some("10.43.0.7:80"));
     }
     #[test]
     fn a_backendless_route_uses_the_default_node() {
