@@ -43,6 +43,7 @@ fn config(kapi_url: &str, _node: std::net::SocketAddr, rules: Vec<RateLimitRule>
         tls: None,
         kapi: Some(KapiConfig {
             url: kapi_url.to_owned(),
+            token: None,
         }),
         drain: Default::default(),
         registry: Default::default(),

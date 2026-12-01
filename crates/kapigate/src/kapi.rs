@@ -77,12 +77,10 @@ impl Informer {
         // ServiceAccount token); the unauthenticated kapi face passes
         // no header at all.
         let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(token) = token {
-            if let Ok(value) =
-                reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            {
-                headers.insert(reqwest::header::AUTHORIZATION, value);
-            }
+        if let Some(token) = token
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
         }
         let http = reqwest::Client::builder()
             .default_headers(headers)
@@ -262,14 +260,21 @@ impl FamilyLoop {
             return Err("list carried no resourceVersion".to_owned());
         };
         let sep = if url.contains('?') { '&' } else { '?' };
-        let watch_url = format!("{url}{sep}watch=true&resourceVersion={rv}");
-        let mut stream = self
-            .inner
-            .http
-            .get(&watch_url)
-            .send()
-            .await
-            .map_err(|e| format!("watch: {e}"))?;
+        // allowWatchBookmarks keeps a healthy-but-quiet family fed: the
+        // idle watchdog below reads silence as a stalled connection, so
+        // the server must be allowed to punctuate it.
+        let watch_url =
+            format!("{url}{sep}watch=true&allowWatchBookmarks=true&resourceVersion={rv}");
+        // The watch-ESTABLISHMENT cap: a stalled connection must not
+        // hang the family's loop forever. (No reqwest `.timeout()` here
+        // — it would kill the open stream after 15s.)
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.inner.http.get(&watch_url).send(),
+        )
+        .await
+        .map_err(|_| "watch establishment exceeded the 15s cap".to_owned())?
+        .map_err(|e| format!("watch: {e}"))?;
         let status = stream.status();
         if status.as_u16() == 410 {
             self.set_state(|s| s.connected = false);
@@ -282,11 +287,17 @@ impl FamilyLoop {
 
         // The JSON-line pump: buffer the chunks, split on newline,
         // apply each event to the table.
+        //
+        // The IDLE WATCHDOG: bookmarks flow on a healthy watch, so a
+        // silent minute is a stalled connection — drop it and let the
+        // cycle re-open from the pinned rv rather than sit deaf while
+        // the surface drifts.
+        const IDLE_CAP: Duration = Duration::from_secs(60);
         let mut buffer = String::new();
         loop {
-            let Some(chunk) = stream
-                .chunk()
+            let Some(chunk) = tokio::time::timeout(IDLE_CAP, stream.chunk())
                 .await
+                .map_err(|_| "watch idle 60s with no events — stalled connection".to_owned())?
                 .map_err(|e| format!("watch read: {e}"))?
             else {
                 break; // the stream ended — the cycle ends, the loop re-opens

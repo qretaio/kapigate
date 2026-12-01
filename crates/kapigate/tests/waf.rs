@@ -55,6 +55,7 @@ fn config(kapi: &str, _node: std::net::SocketAddr, rules: Vec<WafRule>) -> Gatew
         tls: None,
         kapi: Some(KapiConfig {
             url: kapi.to_owned(),
+            token: None,
         }),
         drain: Default::default(),
         registry: Default::default(),

@@ -39,6 +39,7 @@ fn config(_node: std::net::SocketAddr) -> GatewayConfig {
         tls: None,
         kapi: Some(KapiConfig {
             url: "http://127.0.0.1:1".to_owned(),
+            token: None,
         }),
         drain: Default::default(),
         registry: Default::default(),

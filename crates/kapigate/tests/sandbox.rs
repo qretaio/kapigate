@@ -17,6 +17,7 @@ fn config() -> GatewayConfig {
         tls: None,
         kapi: Some(KapiConfig {
             url: "http://127.0.0.1:8643".to_owned(),
+            token: None,
         }),
         drain: DrainConfig {
             timeout_secs: Some(2),

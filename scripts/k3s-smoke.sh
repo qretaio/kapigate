@@ -47,7 +47,7 @@ echo "== deploy kapigate"
 $KUBECTL -n "$NS" apply -f "$HERE/../deploy/k3s/kapigate.yaml" >/dev/null
 
 # ---- component: kubelet/runtime (pods actually run) ----
-if wait_for 120 $KUBECTL -n "$NS" wait --for=condition=Ready pod -l app=kapigate --timeout=1s; then
+if wait_for 120 "$KUBECTL" -n "$NS" wait --for=condition=Ready pod -l app=kapigate --timeout=1s; then
     pass kapigate-pod-ready
 else
     fail kapigate-pod-ready "$( $KUBECTL -n "$NS" get pods -l app=kapigate -o wide 2>&1 | tr '\n' ' ')"

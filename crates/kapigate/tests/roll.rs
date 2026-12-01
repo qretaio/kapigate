@@ -32,6 +32,7 @@ fn gateway_config(
         tls: None,
         kapi: Some(KapiConfig {
             url: format!("http://{kapi_addr}"),
+            token: None,
         }),
         drain: DrainConfig {
             timeout_secs: Some(2),
@@ -251,7 +252,10 @@ async fn the_boot_binds_only_after_the_table_converges() {
     let refusing = mock_kapi_holding("1", true).await;
     let port = free_port();
     let config = gateway_config(refusing, port, 1);
-    let informer = Informer::new(config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""));
+    let informer = Informer::new(
+        config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""),
+        None,
+    );
     let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let inf = Arc::new(informer);
     let run_inf = Arc::clone(&inf);
@@ -331,7 +335,10 @@ async fn the_handshake_gates_on_the_predecessor_version() {
     let ahead_port = free_port();
     mock_predecessor(ahead_port, 999).await;
     let config = gateway_config(kapi, ahead_port, 1);
-    let informer = Informer::new(config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""));
+    let informer = Informer::new(
+        config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""),
+        None,
+    );
     let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let inf = Arc::new(informer);
     let run_inf = Arc::clone(&inf);
@@ -362,7 +369,10 @@ async fn the_handshake_gates_on_the_predecessor_version() {
     // No predecessor (cold boot): the own fact suffices.
     let cold_port = free_port();
     let config = gateway_config(kapi, cold_port, 10);
-    let informer = Informer::new(config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""));
+    let informer = Informer::new(
+        config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""),
+        None,
+    );
     let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let inf = Arc::new(informer);
     let run_inf = Arc::clone(&inf);
@@ -399,7 +409,10 @@ async fn the_boot_refuses_until_every_family_converges() {
     let kapi = mock_kapi_refusing_family("7", "secrets", 3).await;
     let port = free_port();
     let config = gateway_config(kapi, port, 10);
-    let informer = Informer::new(config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""));
+    let informer = Informer::new(
+        config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""),
+        None,
+    );
     let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let inf = Arc::new(informer);
     let run_inf = Arc::clone(&inf);
@@ -505,6 +518,7 @@ async fn a_modified_event_advances_the_informer_position() {
     let config = gateway_config(kapi, free_port(), 10);
     let inf = Arc::new(Informer::new(
         config.kapi.as_ref().map(|k| k.url.as_str()).unwrap_or(""),
+        None,
     ));
     let (_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let run_inf = Arc::clone(&inf);

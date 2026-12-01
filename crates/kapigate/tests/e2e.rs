@@ -232,6 +232,7 @@ fn gateway_config(kapi: std::net::SocketAddr, _node: std::net::SocketAddr) -> Ga
         drain: Default::default(),
         kapi: Some(KapiConfig {
             url: format!("http://{kapi}"),
+            token: None,
         }),
         registry: Default::default(),
         cache_push: Some(CachePushConfig {
